@@ -148,28 +148,40 @@ class MEDSPytorchDataset(torch.utils.data.Dataset):
             └────────────┴─────────────────┴─────────────────────┘
         """
 
-        end_idx_expr = (
-            pl.col(DataSchema.time_name)
-            .search_sorted(pl.col(LabelSchema.prediction_time_name), side="right")
-            .last()
-            .alias(cls.END_IDX)
+        subject_col = DataSchema.subject_id_name
+        time_col = DataSchema.time_name
+        pred_col = LabelSchema.prediction_time_name
+        row_col = "_row"
+        event_idx_col = "_event_idx"
+
+        events = (
+            schema_df.select(subject_col, time_col)
+            .explode(time_col)
+            .with_columns(pl.int_range(pl.len(), dtype=pl.Int64).over(subject_col).alias(event_idx_col))
+            .sort(subject_col, time_col)
         )
 
-        group_cols = ["_row", DataSchema.subject_id_name, LabelSchema.prediction_time_name]
-        out_cols = [DataSchema.subject_id_name, cls.END_IDX, LabelSchema.prediction_time_name]
+        labels = (
+            label_df.filter(pl.col(subject_col).is_in(schema_df[subject_col].implode()))
+            .with_row_index(row_col)
+            .sort(subject_col, pred_col)
+        )
 
+        joined = labels.join_asof(
+            events,
+            left_on=pred_col,
+            right_on=time_col,
+            by=subject_col,
+            strategy="backward",
+        ).with_columns(
+            (pl.col(event_idx_col).fill_null(-1) + 1).cast(pl.UInt32).alias(cls.END_IDX)
+        )
+
+        out_cols = [subject_col, cls.END_IDX, pred_col]
         if cls.LABEL_COL in label_df.collect_schema().names():
-            group_cols.append(cls.LABEL_COL)
             out_cols.append(cls.LABEL_COL)
 
-        return (
-            label_df.join(schema_df, on=DataSchema.subject_id_name, how="inner", maintain_order="left")
-            .with_row_index("_row")
-            .explode(DataSchema.time_name)
-            .group_by(group_cols, maintain_order=True)
-            .agg(end_idx_expr)
-            .select(out_cols)
-        )
+        return joined.sort(row_col).select(out_cols)
 
     def __init__(self, cfg: MEDSTorchDataConfig, split: str):
         super().__init__()
